@@ -34,6 +34,9 @@ placeholders only:
 | `NVIDIA_API_KEY` | Backend-only key for NVIDIA's hosted chat API. Selected repository snippets and aggregate analytics, including private repositories, are sent to NVIDIA. |
 | `NVIDIA_API_BASE_URL` | NVIDIA API base. Default: `https://integrate.api.nvidia.com/v1`. |
 | `NVIDIA_CHAT_MODEL` | Chat model slug. Default: `nvidia/nemotron-3.5-lightning-30b-a3b`. |
+| `NVIDIA_EMBEDDING_MODEL` | Embedding model slug used for RAG chunk embeddings. Default: `nvidia/nv-embedqa-e5-v5`. |
+| `PGVECTOR_DATABASE_URL` | Optional external PostgreSQL + pgvector connection string (e.g. a Neon free tier). When set, RAG vectors, hybrid HNSW + full-text search, and user memory use pgvector instead of the MongoDB fallback. |
+| `PGVECTOR_EMBEDDING_DIM` | Vector dimension of the pgvector store (e.g. `1024`). Used to size new embeddings. |
 
 For local GitHub OAuth, create a GitHub OAuth App and register the exact value
 of `GITHUB_CALLBACK_URL`. For deployment, register the HTTPS callback URL for
@@ -87,7 +90,16 @@ Authenticated API routes:
 | `GET /api/events/:id` | Load an event and its persisted commit details. |
 | `GET /api/events/dashboard` | Return dashboard totals, weekly activity, and recent events. |
 | `GET /api/ai/repositories` | List repositories connected to the signed-in Monitor user from MongoDB. |
+| `GET /api/ai/repositories/:id/index` | Read the RAG index status of a connected repository. |
+| `POST /api/ai/repositories/:id/index` | Index (or re-index) a connected repository's RAG chunks. |
+| `GET /api/ai/sessions` | List the signed-in user's AI chat sessions. |
+| `POST /api/ai/sessions` | Create an AI chat session. |
+| `GET /api/ai/sessions/:sessionId` | Read one AI chat session with its messages. |
+| `DELETE /api/ai/sessions/:sessionId` | Delete an AI chat session. |
+| `POST /api/ai/sessions/:sessionId/messages/:messageId/feedback` | Submit up/down feedback for one assistant message. |
+| `GET /api/ai/telemetry` | Read AI usage telemetry. |
 | `POST /api/ai/chat` | Analyze repository file context and stored activity for an owned repository. |
+| `POST /api/ai/chat/stream` | Streaming (SSE) variant of `/api/ai/chat`. |
 
 ## Repository activity analysis
 
@@ -95,8 +107,24 @@ The AI page uses the signed-in user's GitHub OAuth access token to read the
 selected repository's default-branch tree and retrieve a bounded set of README,
 test, manifest, and query-relevant source files. It skips common generated,
 dependency, fixture, lock, and credential files; redacts common secret formats;
-and limits retrieved context to ten files and 24,000 characters. It also reads
-MongoDB webhook/commit analytics: recent activity covers the last 30 UTC
+and chunks files with structure-aware, line-tracked chunking (`CHUNK_SIZE =
+1200`, `CHUNK_OVERLAP = 200`): up to 200 chunks per README/Markdown document and
+16 per code file, with at most 120 files indexed per repository. Retrieved
+context fits the retrieval token budget (`MAX_RAG_CONTEXT_TOKENS = 4200`, top 8
+chunks), and one file cannot crowd out the others thanks to the per-file chunk
+cap in the Stage 2 reranker.
+
+Vector storage and retrieval use two paths:
+
+- **pgvector (preferred)**: when `PGVECTOR_DATABASE_URL` is set, chunk vectors,
+  hybrid HNSW cosine + `tsvector` full-text search with Reciprocal Rank Fusion
+  (top 24), and user memory live in the external PostgreSQL + pgvector store.
+- **MongoDB fallback**: without it, chunk vectors and activity chunks are kept
+  in MongoDB (`RagChunk`), and retrieval runs the in-process hybrid search
+  (vector + lexical, RRF-fused) in `rag.service.js`.
+
+Dynamic activity chunks built from MongoDB webhook/commit analytics are
+searchable alongside file chunks: recent activity covers the last 30 UTC
 calendar days, while historical branch analytics use the stored branch
 inventory and deduplicated branch commits. Contributor rankings are based on
 unique stored branch commits. Full contributor history requires a completed
@@ -114,9 +142,9 @@ quota rather than assuming unlimited free usage. The repository must be
 connected to the signed-in Monitor user and have webhook/commit records in the
 database to provide analytics.
 
-The older vector index is no longer queried by this workflow. Previously
-generated vector documents, if present in MongoDB, are not used or sent. Never
-place the NVIDIA key in frontend configuration.
+Never place the NVIDIA key in frontend configuration. See `docs/RAG_FLOW.md`
+for the full indexing and retrieval pipeline and `npm run migrate:pgvector`
+for migrating an existing MongoDB RAG index to pgvector.
 
 Webhook deliveries are signature-verified and associated only with a
 repository already connected to the Monitor user. GitHub senders are stored as
